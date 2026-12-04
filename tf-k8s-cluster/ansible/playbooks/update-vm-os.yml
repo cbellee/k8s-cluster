@@ -1,0 +1,67 @@
+- name: Check every VM before starting maintenance
+  hosts: control_plane:workers
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Require Ubuntu
+      ansible.builtin.assert:
+        that: ansible_facts.distribution == "Ubuntu"
+        fail_msg: This playbook only supports Ubuntu VMs.
+
+    - name: Read held packages
+      ansible.builtin.command: apt-mark showhold
+      register: held_packages
+      changed_when: false
+      check_mode: false
+
+    - name: Require Kubernetes packages to remain held
+      ansible.builtin.assert:
+        that:
+          - "'kubeadm' in held_packages.stdout_lines"
+          - "'kubelet' in held_packages.stdout_lines"
+          - "'kubectl' in held_packages.stdout_lines"
+        fail_msg: Hold kubeadm, kubelet and kubectl before running OS maintenance.
+
+    - name: Require each VM to be a Ready schedulable cluster node
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --request-timeout=30s
+          - get
+          - node
+          - "{{ inventory_hostname }}"
+          - -o
+          - json
+      delegate_to: localhost
+      become: false
+      register: node_status
+      changed_when: false
+      check_mode: false
+
+    - name: Validate node status
+      ansible.builtin.assert:
+        that:
+          - not (node_status.stdout | from_json).spec.get('unschedulable', false)
+          - >-
+            ((node_status.stdout | from_json).status.conditions
+            | selectattr('type', 'equalto', 'Ready')
+            | map(attribute='status') | list) == ['True']
+        fail_msg: Node must be Ready and schedulable before maintenance.
+
+- name: Update control-plane VMs one at a time
+  hosts: control_plane
+  order: sorted
+  serial: 1
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - ansible.builtin.import_tasks: update-vm-os-tasks.yml
+
+- name: Update workers after control-plane maintenance
+  hosts: workers
+  order: sorted
+  serial: "{{ update_worker_batch_size | default(1) }}"
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - ansible.builtin.import_tasks: update-vm-os-tasks.yml

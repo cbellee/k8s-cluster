@@ -1,0 +1,68 @@
+- name: Ensure the apt keyring directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Download the target minor's repository signing key
+  ansible.builtin.get_url:
+    url: https://pkgs.k8s.io/core:/stable:/v{{ upgrade_version.split('.')[:2] | join('.') }}/deb/Release.key
+    dest: /etc/apt/keyrings/kubernetes-upgrade.asc
+    mode: '0644'
+
+- name: Select the target minor repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    mode: '0644'
+    content: |
+      deb [signed-by=/etc/apt/keyrings/kubernetes-upgrade.asc] https://pkgs.k8s.io/core:/stable:/v{{ upgrade_version.split('.')[:2] | join('.') }}/deb/ /
+
+- name: Refresh the target repository index
+  ansible.builtin.apt:
+    update_cache: true
+    lock_timeout: 300
+
+- name: Read available package versions
+  ansible.builtin.command: apt-cache madison {{ item }}
+  loop: [kubeadm, kubelet, kubectl]
+  register: upgrade_available
+  changed_when: false
+
+- name: Resolve the exact kubeadm package revision
+  ansible.builtin.set_fact:
+    upgrade_package_candidates: >-
+      {{ upgrade_available.results[0].stdout
+         | regex_findall('\|\s*([^\s|]+)\s*\|')
+         | select('match', '^' ~ (upgrade_version | regex_escape) ~ '-') | list }}
+
+- name: Require the target upstream version to exist
+  ansible.builtin.assert:
+    that: upgrade_package_candidates | length > 0
+    fail_msg: The requested Kubernetes release is not available in the selected apt repository.
+
+- name: Pin the Debian package revision for this node
+  ansible.builtin.set_fact:
+    upgrade_package_version: "{{ upgrade_package_candidates[0] }}"
+
+- name: Require the same exact revision for all three packages
+  ansible.builtin.assert:
+    that: upgrade_package_version in (item.stdout | regex_findall('\|\s*([^\s|]+)\s*\|'))
+    fail_msg: Missing pinned package revision for {{ item.item }}.
+  loop: "{{ upgrade_available.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Upgrade only kubeadm, preserving its package hold
+  block:
+    - name: Install pinned kubeadm
+      ansible.builtin.apt:
+        name: kubeadm={{ upgrade_package_version }}
+        state: present
+        allow_change_held_packages: true
+        fail_on_autoremove: true
+        lock_timeout: 300
+  always:
+    - name: Hold kubeadm
+      ansible.builtin.dpkg_selections:
+        name: kubeadm
+        selection: hold

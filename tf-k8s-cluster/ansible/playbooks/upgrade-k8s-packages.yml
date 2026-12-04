@@ -1,29 +1,211 @@
-- hosts: all
+- name: Validate the complete cluster before upgrading Kubernetes
+  hosts: control_plane:workers
   become: true
+  any_errors_fatal: true
   vars:
-    k8s_channel_effective: "{{ k8s_channel | default('1.35') }}"
-    k8s_repo_effective: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_channel_effective }}/deb/"
-    k8s_key_effective: "https://pkgs.k8s.io/core:/stable:/v{{ k8s_channel_effective }}/deb/Release.key"
+    ansible_host_key_checking: true
   tasks:
-    - name: Unhold Kubernetes packages
-      shell: apt-mark unhold kubeadm kubelet kubectl || true
+    - name: Set upgrade parameters
+      ansible.builtin.set_fact:
+        upgrade_version: "{{ k8s_upgrade_version | default('1.36.6') }}"
+        upgrade_delete_emptydir: "{{ k8s_upgrade_delete_emptydir_data | default(false) | bool }}"
+        ansible_host_key_checking: true
 
-    - name: Refresh Kubernetes apt key for selected channel
-      shell: curl -fsSL {{ k8s_key_effective }} | gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+    - name: Validate target and require the complete inventory
+      ansible.builtin.assert:
+        that:
+          - upgrade_version is match('^1\.(35|36)\.[0-9]+$')
+          - ansible_facts.distribution == 'Ubuntu'
+          - groups['primary_control_plane'] | length == 1
+          - groups['primary_control_plane'][0] == (groups['control_plane'] | sort | first)
+          - >-
+            (ansible_play_hosts_all | sort) ==
+            ((groups['control_plane'] + groups['workers']) | unique | sort)
+          - ansible_check_mode or (k8s_upgrade_backups_confirmed | default(false) | bool)
+        fail_msg: >-
+          Use the full inventory, Ubuntu, and a stable 1.35/1.36 target.
+          Confirm tested etcd/application backups with k8s_upgrade_backups_confirmed=true.
+          Kubernetes 1.37 requires separate Cilium compatibility validation.
 
-    - name: Refresh Kubernetes apt repository for selected channel
-      apt_repository:
-        filename: kubernetes
-        repo: "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] {{ k8s_repo_effective }} /"
+    - name: Read cluster nodes
+      ansible.builtin.command: kubectl --request-timeout=30s get nodes -o json
+      delegate_to: localhost
+      become: false
+      register: upgrade_nodes
+      changed_when: false
+      check_mode: false
+      run_once: true
 
-    - name: Upgrade Kubernetes packages from selected channel
-      apt:
-        name:
-          - kubeadm
-          - kubelet
+    - name: Read administration client version
+      ansible.builtin.command: kubectl version --client -o json
+      delegate_to: localhost
+      become: false
+      register: upgrade_client
+      changed_when: false
+      check_mode: false
+      run_once: true
+
+    - name: Select this node's status
+      ansible.builtin.set_fact:
+        upgrade_node: >-
+          {{ (upgrade_nodes.stdout | from_json)['items']
+             | selectattr('metadata.name', 'equalto', inventory_hostname) | list }}
+
+    - name: Require the expected Ready schedulable node
+      ansible.builtin.assert:
+        that:
+          - upgrade_node | length == 1
+          - not upgrade_node[0].spec.get('unschedulable', false)
+          - >-
+            (upgrade_node[0].status.conditions | selectattr('type', 'equalto', 'Ready')
+             | map(attribute='status') | list) == ['True']
+        fail_msg: Recover missing, cordoned or unhealthy nodes before starting an upgrade.
+
+    - name: Reject minor-version skips, downgrades and unsupported client skew
+      ansible.builtin.assert:
+        that:
+          - upgrade_version is version(upgrade_node[0].status.nodeInfo.kubeletVersion | regex_replace('^v', ''), '>=')
+          - >-
+            (upgrade_version.split('.')[1] | int) -
+            (upgrade_node[0].status.nodeInfo.kubeletVersion.split('.')[1] | int) in [0, 1]
+          - >-
+            ((upgrade_client.stdout | from_json).clientVersion.minor | int) >=
+            (upgrade_version.split('.')[1] | int) - 1
+          - >-
+            ((upgrade_client.stdout | from_json).clientVersion.minor | int) <=
+            (upgrade_node[0].status.nodeInfo.kubeletVersion.split('.')[1] | int) + 1
+        fail_msg: Upgrade at most one minor at a time without downgrades; update local kubectl to supported skew first.
+
+    - name: Require cgroup v2
+      ansible.builtin.command: stat -fc %T /sys/fs/cgroup
+      register: upgrade_cgroup
+      changed_when: false
+      check_mode: false
+      failed_when: upgrade_cgroup.stdout != 'cgroup2fs'
+
+    - name: Verify installed Kubernetes package holds
+      ansible.builtin.command: apt-mark showhold
+      register: upgrade_holds
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        not (['kubeadm', 'kubelet', 'kubectl'] | difference(upgrade_holds.stdout_lines) | length == 0)
+
+    - name: Require Cilium kube-proxy replacement
+      ansible.builtin.command:
+        argv:
           - kubectl
-        state: latest
-        update_cache: true
+          - --request-timeout=30s
+          - -n
+          - kube-system
+          - get
+          - configmap
+          - cilium-config
+          - -o
+          - "jsonpath={.data.kube-proxy-replacement}"
+      delegate_to: localhost
+      become: false
+      register: upgrade_proxy
+      changed_when: false
+      check_mode: false
+      run_once: true
+      failed_when: upgrade_proxy.stdout != 'true'
 
-    - name: Hold Kubernetes packages
-      shell: apt-mark hold kubeadm kubelet kubectl
+    - name: Show the validated upgrade target
+      ansible.builtin.debug:
+        msg: >-
+          {{ inventory_hostname }}: {{ upgrade_node[0].status.nodeInfo.kubeletVersion }}
+          -> v{{ upgrade_version }}; emptyDir deletion={{ upgrade_delete_emptydir }}.
+          Check mode only validates prerequisites; it does not simulate kubeadm.
+
+- name: Upgrade all API servers before upgrading any kubelet
+  hosts: control_plane
+  order: sorted
+  serial: 1
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Upgrade this control-plane instance
+      when: not ansible_check_mode
+      block:
+        - ansible.builtin.import_tasks: upgrade-k8s-prepare.yml
+
+        - name: Review the kubeadm upgrade plan on the primary
+          ansible.builtin.command: kubeadm upgrade plan v{{ upgrade_version }}
+          changed_when: false
+          when: inventory_hostname in groups['primary_control_plane']
+
+        - name: Upgrade the primary control plane without reinstalling kube-proxy
+          ansible.builtin.command:
+            argv:
+              - kubeadm
+              - upgrade
+              - apply
+              - "v{{ upgrade_version }}"
+              - --yes
+              - --skip-phases=addon/kube-proxy
+          when: inventory_hostname in groups['primary_control_plane']
+
+        - name: Upgrade additional control planes without reinstalling kube-proxy
+          ansible.builtin.command: kubeadm upgrade node --skip-phases=addon/kube-proxy
+          when: inventory_hostname not in groups['primary_control_plane']
+
+        - name: Verify this API server has the target image and is Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --request-timeout=30s
+              - -n
+              - kube-system
+              - get
+              - pod
+              - "kube-apiserver-{{ inventory_hostname }}"
+              - -o
+              - json
+          delegate_to: localhost
+          become: false
+          register: upgraded_api
+          changed_when: false
+          retries: 60
+          delay: 10
+          until:
+            - upgraded_api.rc == 0
+            - >-
+              (upgraded_api.stdout | from_json).spec.containers[0].image
+              is search(':v' ~ (upgrade_version | regex_escape) ~ '$')
+            - >-
+              ((upgraded_api.stdout | from_json).status.containerStatuses
+               | map(attribute='ready') | list) == [true]
+
+        - name: Wait for this node's etcd member
+          ansible.builtin.command: kubectl --request-timeout=30s -n kube-system wait pod/etcd-{{ inventory_hostname }} --for=condition=Ready --timeout=5m
+          delegate_to: localhost
+          become: false
+          changed_when: false
+
+- name: Upgrade control-plane kubelets after all API servers
+  hosts: control_plane
+  order: sorted
+  serial: 1
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - ansible.builtin.import_tasks: upgrade-k8s-kubelet.yml
+      when: not ansible_check_mode
+
+- name: Upgrade workers one at a time
+  hosts: workers
+  order: sorted
+  serial: 1
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Upgrade this worker
+      when: not ansible_check_mode
+      block:
+        - ansible.builtin.import_tasks: upgrade-k8s-prepare.yml
+
+        - name: Upgrade worker kubelet configuration
+          ansible.builtin.command: kubeadm upgrade node
+
+        - ansible.builtin.import_tasks: upgrade-k8s-kubelet.yml

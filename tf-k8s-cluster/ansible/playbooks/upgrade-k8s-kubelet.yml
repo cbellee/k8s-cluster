@@ -1,0 +1,64 @@
+- name: Require cluster readiness before draining
+  ansible.builtin.command: kubectl --request-timeout=30s wait node --all --for=condition=Ready --timeout=5m
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Drain with the explicitly selected emptyDir policy
+  ansible.builtin.command:
+    argv: >-
+      {{ ['kubectl', '--request-timeout=30s', 'drain', inventory_hostname,
+          '--ignore-daemonsets', '--timeout=10m']
+         + (['--delete-emptydir-data'] if upgrade_delete_emptydir else []) }}
+  delegate_to: localhost
+  become: false
+
+- name: Upgrade kubelet and kubectl while preserving package holds
+  block:
+    - name: Install pinned kubelet and kubectl
+      ansible.builtin.apt:
+        name:
+          - kubelet={{ upgrade_package_version }}
+          - kubectl={{ upgrade_package_version }}
+        state: present
+        allow_change_held_packages: true
+        fail_on_autoremove: true
+        lock_timeout: 300
+  always:
+    - name: Hold kubelet and kubectl
+      ansible.builtin.dpkg_selections:
+        name: "{{ item }}"
+        selection: hold
+      loop: [kubelet, kubectl]
+
+- name: Restart kubelet
+  ansible.builtin.systemd_service:
+    name: kubelet
+    daemon_reload: true
+    state: restarted
+
+- name: Verify the target kubelet version and Ready condition
+  ansible.builtin.command: kubectl --request-timeout=30s get node {{ inventory_hostname }} -o json
+  delegate_to: localhost
+  become: false
+  register: upgraded_node
+  changed_when: false
+  retries: 60
+  delay: 10
+  until:
+    - upgraded_node.rc == 0
+    - (upgraded_node.stdout | from_json).status.nodeInfo.kubeletVersion == 'v' ~ upgrade_version
+    - >-
+      ((upgraded_node.stdout | from_json).status.conditions
+       | selectattr('type', 'equalto', 'Ready') | map(attribute='status') | list) == ['True']
+
+- name: Verify Cilium recovery
+  ansible.builtin.command: kubectl --request-timeout=30s -n kube-system rollout status daemonset/cilium --timeout=5m
+  delegate_to: localhost
+  become: false
+  changed_when: false
+
+- name: Restore scheduling only after successful verification
+  ansible.builtin.command: kubectl --request-timeout=30s uncordon {{ inventory_hostname }}
+  delegate_to: localhost
+  become: false

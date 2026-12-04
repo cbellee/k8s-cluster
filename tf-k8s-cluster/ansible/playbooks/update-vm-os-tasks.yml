@@ -1,0 +1,56 @@
+- name: Require cluster readiness before draining another batch
+  ansible.builtin.command: kubectl --request-timeout=30s wait node --all --for=condition=Ready --timeout=5m
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Drain with the selected emptyDir policy and respect disruption budgets
+  ansible.builtin.command:
+    argv: >-
+      {{ ['kubectl', '--request-timeout=30s', 'drain', inventory_hostname,
+          '--ignore-daemonsets', '--timeout=10m']
+         + (['--delete-emptydir-data']
+            if (update_delete_emptydir_data | default(false) | bool) else []) }}
+  delegate_to: localhost
+  become: false
+  when: not ansible_check_mode
+
+- name: Upgrade available packages without removing packages or changing holds
+  ansible.builtin.apt:
+    update_cache: true
+    upgrade: dist
+    force_apt_get: true
+    fail_on_autoremove: true
+    lock_timeout: 300
+
+- name: Check whether a reboot is required
+  ansible.builtin.stat:
+    path: /var/run/reboot-required
+  register: reboot_required
+
+- name: Reboot after kernel or other reboot-required updates
+  ansible.builtin.reboot:
+    reboot_timeout: 900
+    post_reboot_delay: 30
+  when:
+    - not ansible_check_mode
+    - reboot_required.stat.exists
+
+- name: Wait for all nodes to be Ready after maintenance
+  ansible.builtin.command: kubectl --request-timeout=30s wait node --all --for=condition=Ready --timeout=10m
+  delegate_to: localhost
+  become: false
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Uncordon the updated node
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --request-timeout=30s
+      - uncordon
+      - "{{ inventory_hostname }}"
+  delegate_to: localhost
+  become: false
+  when: not ansible_check_mode

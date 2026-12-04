@@ -102,6 +102,128 @@ The default node names and IPs match the current working cluster shape:
 - API endpoint alias `kube-cluster-01`
 - Router/BGP peer `192.168.89.1`
 
+## Rolling Kubernetes upgrades
+
+The [upgrade playbook](./ansible/playbooks/upgrade-k8s-packages.yml) performs a
+kubeadm upgrade, not just package installation. Its default target is **1.36.6**;
+it accepts stable 1.35/1.36 targets and refuses minor skips or downgrades.
+Kubernetes 1.37 is intentionally blocked pending stable Cilium compatibility
+validation. Do not run Terraform provisioning to upgrade the live cluster.
+
+From the repository root, first update the local kubectl client to supported
+version skew (1.36.x is suitable for a 1.35-to-1.36 upgrade), then validate:
+
+```bash
+ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+  -i tf-k8s-cluster/ansible/inventory/hosts.ini \
+  tf-k8s-cluster/ansible/playbooks/upgrade-k8s-packages.yml --check
+```
+
+Check mode performs read-only prerequisite checks, not package installation or
+a kubeadm simulation. The complete inventory is required; do not use `--limit`.
+Take and verify etcd and application backups before explicitly applying:
+
+```bash
+ANSIBLE_HOST_KEY_CHECKING=True ansible-playbook \
+  -i tf-k8s-cluster/ansible/inventory/hosts.ini \
+  tf-k8s-cluster/ansible/playbooks/upgrade-k8s-packages.yml \
+  -e k8s_upgrade_version=1.36.6 \
+  -e k8s_upgrade_backups_confirmed=true
+```
+
+The playbook pins an available Debian revision of the requested upstream
+version, upgrades all API servers sequentially before any kubelet, then updates
+control-plane kubelets and workers one at a time. It skips the kube-proxy addon
+to preserve Cilium replacement, retains package holds, drains with eviction/PDB
+protection, and verifies node version/readiness and Cilium before uncordoning.
+Kubeadm renews its managed certificates during upgrade; etcd and CoreDNS can
+also be upgraded. Expect API interruption at the primary-node endpoint.
+
+EmptyDir deletion is refused unless you explicitly add
+`-e k8s_upgrade_delete_emptydir_data=true`. This can lose photo blobs, RabbitMQ
+state, monitoring history and Grafana settings; prior approval for an OS update
+does not imply approval for future Kubernetes maintenance.
+
+On failure the playbook stops; a drained node stays cordoned. Diagnose/recover
+the node before uncordoning and rerunning. A partial control-plane upgrade can
+require kubeadm recovery; do not attempt package downgrades as rollback.
+After success verify Gateway HTTPS, DNS/BGP, Dapr, application functionality and
+Flux. Update Terraform's Kubernetes version/channel inputs and generated
+inventory through the normal configuration workflow so new VMs match the
+upgraded cluster; this playbook does not edit provisioning inputs.
+
+## Rolling Ubuntu OS updates
+
+Run [scripts/update_vm_os.sh](./scripts/update_vm_os.sh) from the VM host with
+SSH access, passwordless sudo on the VMs, and a working local kubectl context.
+The script uses the generated Ansible inventory and verifies SSH host keys.
+Confirm the displayed context is the intended cluster.
+
+```bash
+# Preview package changes; does not drain or reboot nodes.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --check
+
+# Apply during a maintenance window.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --apply
+
+# Control plane sequentially, then all workers in parallel.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --check --parallel-workers
+bash tf-k8s-cluster/scripts/update_vm_os.sh --apply --parallel-workers
+
+# Update only control-plane VMs, one at a time.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --apply --control-plane
+
+# Update only workers in parallel after control-plane maintenance.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --apply --workers --parallel-workers
+```
+
+Run these from the repository root. Check mode cannot predict the results of a
+fresh apt-index download or validate disruption budgets; it is not a full
+rollout simulation. Take backups first and allow for single-replica downtime.
+
+The [playbook](./ansible/playbooks/update-vm-os.yml) checks all inventory VMs are
+Ubuntu, Ready and schedulable and that kubeadm/kubelet/kubectl are already held.
+It processes control-plane nodes first, then workers, alphabetically within
+each group. By default it handles one node at a time: drain, apt full-upgrade,
+reboot if required, wait for cluster readiness, and uncordon. Held packages are
+not upgraded; this is OS maintenance, not a Kubernetes version upgrade.
+Updates requiring package removal are refused for operator review.
+
+`--parallel-workers` uses parallel Ansible SSH connections to update all workers
+as one batch, only after control-plane maintenance succeeds. All drains in a
+batch must succeed before its package updates start. This may leave no
+schedulable workers and cause application downtime or blocked evictions; use a
+maintenance window. Existing disruption budgets and emptyDir protections still
+apply. If a parallel task fails, in-flight operations can finish, but no later
+maintenance tasks proceed. Fix and recover all affected nodes before retrying.
+
+Ansible uses `ubuntu` and your SSH agent/default keys (normally
+`~/.ssh/id_rsa`), and requires verified host keys. To select a different private
+key, set `ANSIBLE_PRIVATE_KEY_FILE` when invoking the script.
+
+Drains respect PodDisruptionBudgets and **refuse emptyDir deletion by default**. Workloads
+such as this cluster's photo stack may therefore block maintenance; arrange
+data-safe workload shutdown/migration first, or explicitly approve pod-local
+data loss with `--delete-emptydir-data`:
+
+```bash
+# Destructive: permit loss of emptyDir state, updating workers one at a time.
+bash tf-k8s-cluster/scripts/update_vm_os.sh --apply --workers --delete-emptydir-data
+```
+
+This can discard photo blobs, RabbitMQ state, Prometheus history and locally
+saved Grafana settings. It does not bypass disruption budgets. The Dapr
+scheduler budget and node-local PVCs can prevent all-worker parallel draining;
+use sequential workers in this cluster. The script never forces eviction.
+On failure it stops, leaving the affected node cordoned rather than continuing
+or claiming success. Diagnose the failure and verify recovery before manually
+running `kubectl uncordon <node>` and starting a new run.
+
+This installs available fixes from enabled apt repositories, not unpublished
+fixes or container-image updates. Ubuntu Pro/ESM coverage must be configured on
+each VM separately. Confirm application health after maintenance; Node Ready
+alone does not prove applications have recovered.
+
 ## Updating SSH access on existing VMs
 
 For new VM builds, cloud-init injects the key from `ssh_public_key_path`.
